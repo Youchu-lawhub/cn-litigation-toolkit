@@ -31,6 +31,7 @@ from legal_common import (
     SIGNATURE_KEYWORDS, PARTY_KEYWORDS, SECTION_TITLES, DATE_PATTERN,
     load_spec, is_title_paragraph, is_signature_paragraph,
     get_run_font_info, make_result as _make_result_common,
+    force_utf8_output,
 )
 
 # ---------------------------------------------------------------------------
@@ -839,19 +840,18 @@ def _verify_v10_signature_align(doc, params):
             continue
         if text.startswith("此致"):
             continue  # 此致不是右对齐
-        if para.alignment is not None and para.alignment != WD_ALIGN_PARAGRAPH.RIGHT:
-            # 检查 jc XML
-            ppr = para._element.find(qn("w:pPr"))
-            if ppr is not None:
-                jc_el = ppr.find(qn("w:jc"))
-                if jc_el is not None:
-                    jc_val = jc_el.get(qn("w:val"))
-                    if jc_val != "right":
-                        issues.append(f"签名段落[{idx}]: \"{text[:20]}\" 对齐={jc_val}")
-                else:
-                    issues.append(f"签名段落[{idx}]: \"{text[:20]}\" 无对齐设置")
-            else:
-                issues.append(f"签名段落[{idx}]: \"{text[:20]}\" 无 pPr")
+        # 先看 w:jc，缺失即视为未设置（Word 按默认左对齐渲染），必须报不合格；
+        # 不能因 para.alignment is None 而跳过该段落。
+        ppr = para._element.find(qn("w:pPr"))
+        jc_el = ppr.find(qn("w:jc")) if ppr is not None else None
+        if jc_el is not None:
+            jc_val = jc_el.get(qn("w:val"))
+            if jc_val != "right":
+                issues.append(f"签名段落[{idx}]: \"{text[:20]}\" 对齐={jc_val}")
+        elif para.alignment is None:
+            issues.append(f"签名段落[{idx}]: \"{text[:20]}\" 无对齐设置(默认left)")
+        elif para.alignment != WD_ALIGN_PARAGRAPH.RIGHT:
+            issues.append(f"签名段落[{idx}]: \"{text[:20]}\" 对齐未设为right")
 
     passed = len(issues) == 0
     actual = "均符合" if passed else "; ".join(issues[:3])
@@ -966,11 +966,14 @@ def convert(md_path: str, docx_path: str, spec_path: str | None = None) -> dict:
     # Tier 3: pandoc
     try:
         import subprocess
-        # pandoc 模板路径：相对于套件根目录（scripts 的父目录）
-        _ref_doc = str(Path(__file__).resolve().parent.parent / "templates" / "reference.docx")
+        # pandoc 模板路径：templates/ 与本脚本同级（均位于 scripts/ 下）
+        _ref_doc = Path(__file__).resolve().parent / "templates" / "reference.docx"
+        _cmd = ["pandoc", md_path, "-o", docx_path]
+        # 模板缺失时不传 --reference-doc，否则 pandoc 直接报错退出
+        if _ref_doc.is_file():
+            _cmd.append(f"--reference-doc={_ref_doc}")
         result = subprocess.run(
-            ["pandoc", md_path, "-o", docx_path, f"--reference-doc={_ref_doc}"],
-            capture_output=True, text=True, timeout=30
+            _cmd, capture_output=True, text=True, timeout=30
         )
         if result.returncode == 0:
             report["tier"] = "Tier 3 (pandoc)"
@@ -997,9 +1000,11 @@ def _auto_fix(doc: Document, failed_items: list[dict], params: dict) -> list[str
     """自动修复可精确定向修正的偏差。"""
     fixed = []
     body = params["body"]
-    page = params["page"]
     title = params["title"]
     builder = DocxBuilder(params)  # 创建一次，复用
+    # DocxBuilder.__init__ 会新建一个空白 Document，而 _setup_page() 作用于
+    # builder.doc。此处指向待修复文档，否则页面修复会写进那个空白文档。
+    builder.doc = doc
 
     for item in failed_items:
         check = item["check"]
@@ -1059,6 +1064,7 @@ def _auto_fix(doc: Document, failed_items: list[dict], params: dict) -> list[str
 # ===========================================================================
 
 def main() -> int:
+    force_utf8_output()
     parser = argparse.ArgumentParser(
         description="法律文书 Markdown → Word 转换器",
         formatter_class=argparse.RawDescriptionHelpFormatter,
